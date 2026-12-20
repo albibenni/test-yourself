@@ -27,6 +27,7 @@ export const ReviewRecommendationSchema = z.object({
   dueDate: z.string().date(),
   intervalDays: ReviewIntervalSchema,
   createdAt: z.string().datetime(),
+  baselineRequired: z.boolean().optional(),
 });
 export type ReviewRecommendation = z.infer<typeof ReviewRecommendationSchema>;
 
@@ -74,7 +75,9 @@ const nextSuccessfulInterval = (
   if (current < 7) return 7;
   if (current < 14) return 14;
   if (current < 30) return 30;
-  return current;
+  if (current < 60) return 60;
+  if (current < 90) return 90;
+  return current + 30;
 };
 
 const recoveryInterval = (
@@ -172,7 +175,19 @@ const saveLearningData = (data: LearningData, storage: Storage) => {
   storage.setItem(LEARNING_STORAGE_KEY, JSON.stringify(data));
 };
 
-export async function syncLearningProgress(
+let pendingLearningSync: Promise<unknown> = Promise.resolve();
+
+export function syncLearningProgress(
+  storage: Storage = window.localStorage,
+): Promise<LearningData> {
+  const next = pendingLearningSync
+    .catch(() => undefined)
+    .then(() => performLearningSync(storage));
+  pendingLearningSync = next;
+  return next;
+}
+
+async function performLearningSync(
   storage: Storage = window.localStorage,
 ): Promise<LearningData> {
   const localData = loadLearningData(storage);
@@ -228,6 +243,9 @@ export function completeAndSaveReview(
     quizPath: input.quizPath,
     contentKind: input.contentKind,
     createdAt: assessedAt,
+    baselineRequired:
+      completion.recommendation.scope === "full" &&
+      !existing?.state.currentIntervalDays,
   });
   const nextRecord = LearningRecordSchema.parse({
     quizPath: input.quizPath,
@@ -266,6 +284,22 @@ export function getReviewSet(
   );
 }
 
+export function needsReviewBaseline(
+  recommendation: ReviewRecommendation,
+  data: LearningData,
+): boolean {
+  return (
+    recommendation.scope === "full" &&
+    recommendation.baselineRequired === true &&
+    !data.reviewSets.some(
+      (reviewSet) =>
+        reviewSet.quizPath === recommendation.quizPath &&
+        reviewSet.id !== recommendation.id &&
+        reviewSet.scope === "full",
+    )
+  );
+}
+
 const daysBetween = (now: Date, dueDate: string): number => {
   const [year, month, day] = dueDate.split("-").map(Number);
   const start = Date.UTC(now.getFullYear(), now.getMonth(), now.getDate());
@@ -284,14 +318,20 @@ export function updateReviewSchedule(
   );
   if (reviewSetIndex === -1) return undefined;
 
+  const savedReviewSet = data.reviewSets[reviewSetIndex];
+  // Keep the interval's anchor when an already scheduled review is edited.
+  // A baseline selected after completion starts at scheduling instead.
+  const intervalStart = new Date(`${savedReviewSet.dueDate}T00:00:00`);
+  intervalStart.setDate(intervalStart.getDate() - savedReviewSet.intervalDays);
   const intervalDays = daysBetween(
-    new Date(data.reviewSets[reviewSetIndex].createdAt),
+    needsReviewBaseline(savedReviewSet, data) ? new Date() : intervalStart,
     dueDate,
   );
   const updatedReviewSet = ReviewRecommendationSchema.parse({
     ...data.reviewSets[reviewSetIndex],
     dueDate,
     intervalDays,
+    baselineRequired: false,
   });
   const reviewSets = [...data.reviewSets];
   reviewSets[reviewSetIndex] = updatedReviewSet;

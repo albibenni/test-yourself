@@ -213,10 +213,14 @@ fn leaves<'a>(events: impl Iterator<Item = &'a Value>) -> Vec<&'a Value> {
 
 fn review_signature(review: &Value) -> Option<String> {
     Some(format!(
-        "{}|{}|{}",
+        "{}|{}|{}|{}",
         review.get("id")?.as_str()?,
         review.get("dueDate")?.as_str()?,
-        review.get("intervalDays")?.as_u64()?
+        review.get("intervalDays")?.as_u64()?,
+        review
+            .get("baselineRequired")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
     ))
 }
 
@@ -315,6 +319,14 @@ pub(crate) fn sync_learning_data_at_root(root: &Path, local: Value) -> Result<Va
             .into_iter()
             .filter_map(event_id)
             .collect::<Vec<_>>();
+        // A child must sort after its parents even when saves share a
+        // millisecond or the device clock moves backwards.
+        let parent_written_at = events
+            .iter()
+            .filter(|event| event_id(event).is_some_and(|id| parent_event_ids.contains(&id)))
+            .filter_map(|event| event.get("writtenAtMs").and_then(Value::as_u64))
+            .max()
+            .unwrap_or(0);
         let event = json!({
             "version": 1,
             "eventId": uuid::Uuid::new_v4().to_string(),
@@ -322,7 +334,7 @@ pub(crate) fn sync_learning_data_at_root(root: &Path, local: Value) -> Result<Va
             "relativePath": relative_path,
             "contentKind": record.get("contentKind").cloned().unwrap_or(json!("quiz")),
             "parentEventIds": parent_event_ids,
-            "writtenAtMs": now_millis(),
+            "writtenAtMs": now_millis().max(parent_written_at.saturating_add(1)),
             "state": record.get("state").cloned().unwrap_or(Value::Null),
             "attempts": new_attempts,
             "reviewSets": new_reviews,
@@ -630,5 +642,49 @@ mod tests {
 
         assert!(error.contains("Invalid learning event"));
         assert!(error.contains("corrupt.json"));
+    }
+
+    #[test]
+    fn persists_baseline_selection_even_when_the_date_does_not_change() {
+        let temp = tempfile::tempdir().unwrap();
+        let quiz = temp.path().join("quiz.md");
+        std::fs::write(&quiz, "# Quiz\n").unwrap();
+        let mut local = json!({
+            "version": 1,
+            "records": [{
+                "quizPath": quiz,
+                "contentKind": "quiz",
+                "state": {
+                    "currentIntervalDays": 3,
+                    "pendingIncorrectIds": [],
+                    "resumeIntervalDays": null,
+                    "status": "scheduled-full"
+                },
+                "attempts": []
+            }],
+            "reviewSets": [{
+                "id": "first-review",
+                "quizPath": quiz,
+                "contentKind": "quiz",
+                "scope": "full",
+                "questionIds": ["1"],
+                "dueDate": "2026-10-18",
+                "intervalDays": 3,
+                "createdAt": "2026-10-15T10:00:00.000Z",
+                "baselineRequired": true
+            }]
+        });
+        let first = sync_learning_data_at_root(temp.path(), local.clone()).unwrap();
+        assert_eq!(first["reviewSets"][0]["baselineRequired"], true);
+        local["reviewSets"][0]["baselineRequired"] = json!(false);
+        sync_learning_data_at_root(temp.path(), local).unwrap();
+        let reloaded = sync_learning_data_at_root(
+            temp.path(),
+            json!({ "version": 1, "records": [], "reviewSets": [] }),
+        )
+        .unwrap();
+        assert_eq!(reloaded["reviewSets"][0]["baselineRequired"], false);
+        assert_eq!(reloaded["records"][0]["state"]["currentIntervalDays"], 3);
+        assert_eq!(reloaded["records"][0]["attempts"], json!([]));
     }
 }

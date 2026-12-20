@@ -1,7 +1,11 @@
 import { useEffect, useRef, useState } from "react";
 
 import { useTodoist } from "../hooks/useTodoist";
-import type { ReviewRecommendation } from "../learning/reviewProgress";
+import {
+  needsReviewBaseline,
+  type ReviewRecommendation,
+  syncLearningProgress,
+} from "../learning/reviewProgress";
 import type { Project, QuizMetadata, Task } from "../types";
 import { ScheduleManagementDialog } from "./ScheduleManagementDialog";
 
@@ -35,6 +39,49 @@ export function ScheduleModal({
   const [selectedProjectId, setSelectedProjectId] = useState<string>("");
   const [taskCounts, setTaskCounts] = useState<TaskCountMap>({});
   const [matchingTasks, setMatchingTasks] = useState<Task[] | null>(null);
+  const [historyStatus, setHistoryStatus] = useState<
+    "checking" | "ready" | "error"
+  >("checking");
+  const [baselineRequired, setBaselineRequired] = useState(false);
+  const [baselineChosen, setBaselineChosen] = useState(false);
+  const [customInterval, setCustomInterval] = useState("");
+  const [historyRetry, setHistoryRetry] = useState(0);
+  const recommendationId = recommendation?.id;
+  const recommendationScope = recommendation?.scope;
+
+  useEffect(() => {
+    if (!isOpen || !recommendationId || recommendationScope !== "full") return;
+    let cancelled = false;
+    setHistoryStatus("checking");
+    setBaselineChosen(false);
+    setCustomInterval("");
+    void syncLearningProgress()
+      .then((data) => {
+        if (cancelled) return;
+        const saved = data.reviewSets.find(
+          (reviewSet) => reviewSet.id === recommendationId,
+        );
+        if (!saved) {
+          setHistoryStatus("error");
+          return;
+        }
+        setBaselineRequired(needsReviewBaseline(saved, data));
+        setHistoryStatus("ready");
+      })
+      .catch(() => {
+        if (!cancelled) setHistoryStatus("error");
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, recommendationId, recommendationScope, historyRetry]);
+
+  const scheduleBlocked =
+    recommendation?.scope === "full" &&
+    (historyStatus !== "ready" ||
+      (baselineRequired &&
+        (!baselineChosen ||
+          !(new Date(`${dueDateString}T00:00:00`) > new Date()))));
 
   const {
     getProjects,
@@ -278,7 +325,7 @@ export function ScheduleModal({
   }, [isOpen, getProjects, getTasks, setError]);
 
   const handleSchedule = async () => {
-    if (!quiz || isScheduling) return;
+    if (!quiz || isScheduling || scheduleBlocked || error) return;
     setIsScheduling(true);
     setError("");
 
@@ -369,6 +416,22 @@ export function ScheduleModal({
     }
 
     setShowCalendar(false);
+  };
+
+  const chooseBaseline = (days: number) => {
+    const date = new Date();
+    date.setDate(date.getDate() + days);
+    if (
+      !Number.isSafeInteger(days) ||
+      days < 1 ||
+      isNaN(date.getTime()) ||
+      date.getFullYear() > 9999
+    ) {
+      setBaselineChosen(false);
+      return;
+    }
+    handleDateSelect(date.getFullYear(), date.getMonth(), date.getDate());
+    setBaselineChosen(true);
   };
 
   const renderCalendar = () => {
@@ -567,7 +630,6 @@ export function ScheduleModal({
     p.name.toLowerCase().includes(projectSearchQuery),
   );
 
-  // oxlint-disable react-hooks/exhaustive-deps -- stable keyboard listener
   useEffect(() => {
     if (!isOpen) return;
     const handleGlobalKeyDown = (e: KeyboardEvent) => {
@@ -577,6 +639,8 @@ export function ScheduleModal({
       } else if (e.key === "Enter" && !e.shiftKey) {
         const activeElem = document.activeElement;
         const isDropdownButton =
+          activeElem?.tagName === "BUTTON" ||
+          activeElem?.tagName === "INPUT" ||
           activeElem?.classList.contains("project-dropdown-item") ||
           activeElem?.classList.contains("segment-btn") ||
           activeElem?.classList.contains("action-pill");
@@ -588,8 +652,7 @@ export function ScheduleModal({
     };
     window.addEventListener("keydown", handleGlobalKeyDown);
     return () => window.removeEventListener("keydown", handleGlobalKeyDown);
-  }, [isOpen, isScheduling, matchingTasks, onClose]);
-  // oxlint-enable react-hooks/exhaustive-deps
+  });
 
   useEffect(() => {
     if (inputRef.current) {
@@ -638,9 +701,70 @@ export function ScheduleModal({
             {recommendation.scope === "incorrect"
               ? `${recommendation.questionIds.length} incorrect questions`
               : `all ${recommendation.questionIds.length} questions`}
-            . Changing the date also updates this quiz's learning interval.
+            {recommendation.scope === "full"
+              ? ". Changing the date also updates this quiz's learning interval."
+              : ". The full-review recovery interval stays separate."}
           </div>
         )}
+
+        {recommendation?.scope === "full" && historyStatus === "checking" && (
+          <p role="status">Checking learning history…</p>
+        )}
+        {recommendation?.scope === "full" && historyStatus === "error" && (
+          <div role="alert">
+            Unable to check learning history. Retry before scheduling.
+            <button
+              type="button"
+              className="button-secondary"
+              onClick={() => setHistoryRetry((value) => value + 1)}
+            >
+              Retry history check
+            </button>
+          </div>
+        )}
+        {recommendation?.scope === "full" &&
+          historyStatus === "ready" &&
+          baselineRequired && (
+            <fieldset className="review-baseline" disabled={isScheduling}>
+              <legend>Set your starting review interval</legend>
+              <p>
+                How many days until your next full review? Future successful
+                reviews advance from this interval.
+              </p>
+              <div className="review-baseline-options">
+                {[1, 3, 7, 14, 30].map((days) => (
+                  <button
+                    type="button"
+                    className="action-pill"
+                    key={days}
+                    onClick={() => {
+                      setCustomInterval("");
+                      chooseBaseline(days);
+                    }}
+                  >
+                    {days} {days === 1 ? "day" : "days"}
+                  </button>
+                ))}
+                <label>
+                  Custom days
+                  <input
+                    type="number"
+                    min="1"
+                    step="1"
+                    value={customInterval}
+                    onChange={(event) => {
+                      setCustomInterval(event.target.value);
+                      chooseBaseline(Number(event.target.value));
+                    }}
+                  />
+                </label>
+              </div>
+              <p>
+                Your selected date sets the starting interval when you add the
+                task.
+              </p>
+            </fieldset>
+          )}
 
         <div
           className="quick-add-input-wrapper"
@@ -961,7 +1085,7 @@ export function ScheduleModal({
               <button
                 className="button-primary"
                 onClick={() => void handleSchedule()}
-                disabled={isScheduling || !!error}
+                disabled={isScheduling || !!error || !!scheduleBlocked}
               >
                 {isScheduling ? "Adding..." : "Add Task"}
               </button>

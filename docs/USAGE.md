@@ -51,7 +51,9 @@ After a quiz is completed, Test Yourself stores question-level performance in th
 
 - An initial mistake produces an incorrect-only review suggestion for tomorrow.
 - Completing that focused review produces a full-quiz suggestion in 3 days.
-- Successful full reviews advance through 7, 14, and 30-day intervals.
+- When scheduling a full-review recommendation without a previous baseline, choose 1, 3, 7, 14, or 30 days, or enter a custom number of days. This sets the upcoming review date and is saved after the Todoist task is added. Cancelling leaves the baseline choice unsaved.
+- Successful full reviews advance through 1 → 3 → 7 → 14 → 30 → 60 → 90 days, then increase by 30 days. Without a chosen baseline, the initial successful review recommends 3 days. Custom intervals advance to the next larger step below 90 days, then increase by 30 days.
+- Full-review scheduling checks synced learning history first. If that check fails, retry it before adding the task; an unavailable history is never treated as an empty history.
 - A failed longer review first schedules its incorrect questions for tomorrow, then shortens the following full review according to the previous interval.
 
 Focused Todoist tasks contain a `test-yourself://review?set=...` deep link. Opening the task launches Test Yourself with only the questions saved in that review set. A later full-review task still contains the complete question suite.

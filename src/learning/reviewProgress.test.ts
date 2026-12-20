@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import { describe, expect, it, vi } from "vite-plus/test";
+import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
 import {
   calculateReviewCompletion,
@@ -7,6 +7,7 @@ import {
   getReviewSet,
   LearningDataSchema,
   loadLearningData,
+  needsReviewBaseline,
   syncLearningProgress,
   updateReviewSchedule,
 } from "./reviewProgress";
@@ -15,6 +16,8 @@ vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 
 const allQuestionIds = ["1", "2", "3"];
 const now = new Date(2026, 9, 15, 12);
+
+afterEach(() => vi.useRealTimers());
 
 describe("calculateReviewCompletion", () => {
   it("recommends an incorrect-only review tomorrow after an initial error", () => {
@@ -63,10 +66,18 @@ describe("calculateReviewCompletion", () => {
 
   it.each([
     [null, 3],
+    [1, 3],
     [3, 7],
     [7, 14],
     [14, 30],
-    [30, 30],
+    [30, 60],
+    [60, 90],
+    [90, 120],
+    [120, 150],
+    [10, 14],
+    [45, 60],
+    [75, 90],
+    [100, 130],
   ] as const)(
     "advances a successful full review from %s to %s days",
     (currentIntervalDays, expectedIntervalDays) => {
@@ -93,6 +104,8 @@ describe("calculateReviewCompletion", () => {
     [7, 3],
     [14, 7],
     [30, 14],
+    [60, 30],
+    [90, 45],
   ] as const)(
     "remediates tomorrow and resumes a failed %s-day review after %s days",
     (currentIntervalDays, expectedResumeInterval) => {
@@ -173,6 +186,8 @@ describe("LearningDataSchema", () => {
   });
 
   it("updates the saved review date and full-review interval after scheduling", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(now);
     const storage = new MemoryStorage();
     completeAndSaveReview(
       {
@@ -197,6 +212,65 @@ describe("LearningDataSchema", () => {
       loadLearningData(storage).records[0]?.state.currentIntervalDays,
     ).toBe(60);
     expect(getReviewSet("review-123", storage)).toEqual(updated);
+  });
+
+  it("keeps baseline eligibility through cancellation and sync, then saves the selected starting interval", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(now);
+    const storage = new MemoryStorage();
+    const input = {
+      allQuestionIds,
+      assessments: { "1": "correct", "2": "correct", "3": "correct" } as const,
+      contentKind: "quiz" as const,
+      now,
+      quizPath: "/vault/security.md",
+      scope: "full" as const,
+    };
+    const recommendation = completeAndSaveReview(input, storage, () => "first");
+    expect(needsReviewBaseline(recommendation, loadLearningData(storage))).toBe(
+      true,
+    );
+    vi.mocked(invoke).mockResolvedValueOnce(loadLearningData(storage));
+    await syncLearningProgress(storage);
+    expect(getReviewSet("first", storage)?.baselineRequired).toBe(true);
+
+    // Scheduling later still means seven days from scheduling, not completion.
+    vi.setSystemTime(new Date(2026, 9, 17, 12));
+    const scheduled = updateReviewSchedule("first", "2026-10-24", storage)!;
+    expect(scheduled.intervalDays).toBe(7);
+    expect(
+      updateReviewSchedule("first", "2026-10-24", storage)?.intervalDays,
+    ).toBe(7);
+    expect(needsReviewBaseline(scheduled, loadLearningData(storage))).toBe(
+      false,
+    );
+    expect(loadLearningData(storage).records[0].attempts).toHaveLength(1);
+    const next = completeAndSaveReview(input, storage, () => "second");
+    expect(next.intervalDays).toBe(14);
+    expect(next.baselineRequired).toBe(false);
+  });
+
+  it("suppresses a first-time prompt when sync reveals an earlier full review", () => {
+    const storage = new MemoryStorage();
+    const recommendation = completeAndSaveReview(
+      {
+        allQuestionIds,
+        assessments: { "1": "correct" },
+        contentKind: "quiz",
+        now,
+        quizPath: "/vault/security.md",
+        scope: "full",
+      },
+      storage,
+      () => "current",
+    );
+    const data = loadLearningData(storage);
+    data.reviewSets.push({
+      ...recommendation,
+      id: "earlier",
+      baselineRequired: false,
+    });
+    expect(needsReviewBaseline(recommendation, data)).toBe(false);
   });
 
   it("keeps the resumed full-review interval when rescheduling remediation", () => {

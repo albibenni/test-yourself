@@ -11,10 +11,20 @@ import {
 } from "vite-plus/test";
 
 import * as useTodoistModule from "../hooks/useTodoist";
+import {
+  type LearningData,
+  type ReviewRecommendation,
+  syncLearningProgress,
+} from "../learning/reviewProgress";
 import { ScheduleModal } from "./ScheduleModal";
 
 vi.mock("../hooks/useTodoist", () => ({
   useTodoist: vi.fn(),
+}));
+
+vi.mock("../learning/reviewProgress", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../learning/reviewProgress")>()),
+  syncLearningProgress: vi.fn(),
 }));
 
 describe("ScheduleModal", () => {
@@ -42,8 +52,26 @@ describe("ScheduleModal", () => {
     onCheckResult: vi.fn(),
   };
 
+  const firstReview: ReviewRecommendation = {
+    id: "first-review",
+    quizPath: mockQuiz.path,
+    contentKind: "quiz",
+    scope: "full",
+    questionIds: ["1", "2"],
+    dueDate: "2026-10-18",
+    intervalDays: 3,
+    createdAt: "2026-10-15T10:00:00.000Z",
+    baselineRequired: true,
+  };
+  const firstReviewData: LearningData = {
+    version: 1,
+    records: [],
+    reviewSets: [firstReview],
+  };
+
   beforeEach(() => {
     vi.clearAllMocks();
+    vi.mocked(syncLearningProgress).mockResolvedValue(firstReviewData);
 
     mockGetProjects = vi.fn().mockResolvedValue([{ id: "p1", name: "Inbox" }]);
     mockGetTasks = vi.fn().mockResolvedValue([]);
@@ -183,6 +211,10 @@ describe("ScheduleModal", () => {
 
     await waitFor(() => expect(mockGetDefaultSettings).toHaveBeenCalled());
     expect(screen.getByText(/2 incorrect questions/i)).toBeInTheDocument();
+    expect(syncLearningProgress).not.toHaveBeenCalled();
+    expect(
+      screen.queryByText("Set your starting review interval"),
+    ).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "Add Task" }));
 
@@ -195,6 +227,90 @@ describe("ScheduleModal", () => {
       );
       expect(onSuccess).toHaveBeenCalledWith("October 16th", "2026-10-16");
     });
+  });
+
+  it("offers all baseline choices and schedules seven days from today", async () => {
+    render(<ScheduleModal {...defaultProps} recommendation={firstReview} />);
+    await screen.findByText("Set your starting review interval");
+    const add = screen.getByRole("button", { name: "Add Task" });
+    expect(add).toBeDisabled();
+    for (const label of ["1 day", "3 days", "7 days", "14 days", "30 days"]) {
+      expect(screen.getByRole("button", { name: label })).toBeInTheDocument();
+    }
+    // Keyboard submission must obey the same baseline requirement as the button.
+    fireEvent.keyDown(screen.getByLabelText("Task name"), { key: "Enter" });
+    expect(mockAddTask).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "7 days" }));
+    fireEvent.click(add);
+    const due = new Date();
+    due.setDate(due.getDate() + 7);
+    const expectedDate = `${due.getFullYear()}-${String(due.getMonth() + 1).padStart(2, "0")}-${String(due.getDate()).padStart(2, "0")}`;
+    await waitFor(() =>
+      expect(mockAddTask).toHaveBeenCalledWith(
+        expect.objectContaining({ dueString: expectedDate }),
+      ),
+    );
+  });
+
+  it("validates custom intervals and does not save a cancelled choice", async () => {
+    const { rerender } = render(
+      <ScheduleModal {...defaultProps} recommendation={firstReview} />,
+    );
+    await screen.findByText("Set your starting review interval");
+    const custom = screen.getByRole("spinbutton", { name: "Custom days" });
+    for (const value of ["0", "-1", "2.5", ""]) {
+      fireEvent.change(custom, { target: { value } });
+      expect(screen.getByRole("button", { name: "Add Task" })).toBeDisabled();
+    }
+    fireEvent.change(custom, { target: { value: "45" } });
+    expect(screen.getByRole("button", { name: "Add Task" })).toBeEnabled();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(mockAddTask).not.toHaveBeenCalled();
+    expect(defaultProps.onSuccess).not.toHaveBeenCalled();
+    rerender(
+      <ScheduleModal
+        {...defaultProps}
+        isOpen={false}
+        recommendation={firstReview}
+      />,
+    );
+    rerender(<ScheduleModal {...defaultProps} recommendation={firstReview} />);
+    await screen.findByText("Set your starting review interval");
+    expect(screen.getByRole("button", { name: "Add Task" })).toBeDisabled();
+    fireEvent.change(screen.getByRole("spinbutton", { name: "Custom days" }), {
+      target: { value: "45" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Add Task" }));
+    await waitFor(() => expect(mockAddTask).toHaveBeenCalledTimes(1));
+  });
+
+  it("requires a successful history check and allows retry", async () => {
+    vi.mocked(syncLearningProgress).mockRejectedValueOnce(new Error("Offline"));
+    render(<ScheduleModal {...defaultProps} recommendation={firstReview} />);
+    await screen.findByText(/Unable to check learning history/);
+    expect(
+      screen.queryByText("Set your starting review interval"),
+    ).not.toBeInTheDocument();
+    fireEvent.keyDown(screen.getByLabelText("Task name"), { key: "Enter" });
+    expect(mockAddTask).not.toHaveBeenCalled();
+    fireEvent.click(
+      screen.getByRole("button", { name: "Retry history check" }),
+    );
+    await screen.findByText("Set your starting review interval");
+  });
+
+  it("does not offer a baseline for established history without Todoist tasks", async () => {
+    vi.mocked(syncLearningProgress).mockResolvedValueOnce({
+      ...firstReviewData,
+      reviewSets: [{ ...firstReview, baselineRequired: false }],
+    });
+    render(<ScheduleModal {...defaultProps} recommendation={firstReview} />);
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Add Task" })).toBeEnabled(),
+    );
+    expect(
+      screen.queryByText("Set your starting review interval"),
+    ).not.toBeInTheDocument();
   });
 
   it("does not reset the date when typing '1w' and then hitting Enter", async () => {
