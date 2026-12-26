@@ -613,8 +613,8 @@ mod tests {
         assert_eq!(synced["reviewSets"][0]["id"], "review-123");
         assert_eq!(
             synced["reviewSets"][0]["quizPath"],
-            second_root
-                .join("Security/csp.md")
+            std::fs::canonicalize(second_root.join("Security/csp.md"))
+                .unwrap()
                 .to_string_lossy()
                 .as_ref()
         );
